@@ -1,6 +1,8 @@
 package main
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -104,11 +107,12 @@ func appUpdateCheck() (string, error) {
 	if ver == "" || !versionNewer(ver, current) {
 		return jsonMarshal(info)
 	}
+	asset, sum := updateAssetNames(ver)
 	for _, a := range rel.Assets {
-		if a.Name == "NeoMind-Setup-"+ver+".exe" {
+		if a.Name == asset {
 			info.URL = a.URL
 		}
-		if a.Name == "NeoMind-Setup-"+ver+".exe.sha256" {
+		if a.Name == sum {
 			info.SHA = a.URL
 		}
 	}
@@ -121,6 +125,19 @@ func appUpdateCheck() (string, error) {
 	}
 	info.Notes = rel.Body
 	return jsonMarshal(info)
+}
+
+func updateAssetNames(version string) (asset, sum string) {
+	switch runtime.GOOS {
+	case "windows":
+		name := "NeoMind-Setup-" + version + ".exe"
+		return name, name + ".sha256"
+	case "linux":
+		name := "neomind-linux-amd64.tar.gz"
+		return name, name + ".sha256"
+	default:
+		return "", ""
+	}
 }
 
 func jsonMarshal(v interface{}) (string, error) {
@@ -151,13 +168,17 @@ func appUpdateApply(downloadURL, shaURL, version string) (string, error) {
 	if !strings.HasPrefix(downloadURL, "https://github.com/") || !strings.HasPrefix(shaURL, "https://github.com/") {
 		return "", fmt.Errorf("invalid update URL")
 	}
+	asset, _ := updateAssetNames(version)
+	if asset == "" {
+		return "", fmt.Errorf("auto-update is not available on %s", runtime.GOOS)
+	}
 	dir, err := os.MkdirTemp("", "neomind-update-")
 	if err != nil {
 		return "", err
 	}
-	installer := filepath.Join(dir, "NeoMind-Setup-"+version+".exe")
-	sumFile := filepath.Join(dir, "NeoMind-Setup-"+version+".exe.sha256")
-	if err := downloadFile(downloadURL, installer); err != nil {
+	pkg := filepath.Join(dir, asset)
+	sumFile := filepath.Join(dir, asset+".sha256")
+	if err := downloadFile(downloadURL, pkg); err != nil {
 		return "", err
 	}
 	if err := downloadFile(shaURL, sumFile); err != nil {
@@ -171,7 +192,7 @@ func appUpdateApply(downloadURL, shaURL, version string) (string, error) {
 	if len(fields) == 0 {
 		return "", fmt.Errorf("checksum file is empty")
 	}
-	f, err := os.Open(installer)
+	f, err := os.Open(pkg)
 	if err != nil {
 		return "", err
 	}
@@ -189,7 +210,7 @@ func appUpdateApply(downloadURL, shaURL, version string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	cmd := exec.Command(self, "--neomind-update", installer, self, strconv.Itoa(os.Getpid()))
+	cmd := exec.Command(self, "--neomind-update", pkg, self, strconv.Itoa(os.Getpid()))
 	if err := cmd.Start(); err != nil {
 		return "", err
 	}
@@ -197,16 +218,70 @@ func appUpdateApply(downloadURL, shaURL, version string) (string, error) {
 	return `{"ok":true}`, nil
 }
 
-func runAppUpdater(installer, app, pid string) {
+func runAppUpdater(pkg, app, pid string) {
 	// Give the editor a moment to close before replacing its files.
 	_ = pid
 	time.Sleep(1500 * time.Millisecond)
-	cmd := exec.Command(installer, "/VERYSILENT", "/NORESTART", "/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS")
-	_ = cmd.Run()
-	_ = os.Remove(installer)
+	switch runtime.GOOS {
+	case "windows":
+		cmd := exec.Command(pkg, "/VERYSILENT", "/NORESTART", "/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS")
+		_ = cmd.Run()
+		_ = os.Remove(pkg)
+	case "linux":
+		_ = applyLinuxUpdate(pkg, app)
+		_ = os.Remove(pkg)
+	default:
+		return
+	}
 	next := exec.Command(app)
 	_ = next.Start()
 	_ = next.Process.Release()
+}
+
+func applyLinuxUpdate(pkg, app string) error {
+	f, err := os.Open(pkg)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return err
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	appDir := filepath.Dir(app)
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		name := filepath.Clean(h.Name)
+		base := filepath.Base(name)
+		if base != "neomind-gui" && base != "neomind" && base != "neomind-core" {
+			continue
+		}
+		target := filepath.Join(appDir, base)
+		tmp := target + ".new"
+		out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(out, tr); err != nil {
+			_ = out.Close()
+			return err
+		}
+		if err := out.Close(); err != nil {
+			return err
+		}
+		if err := os.Rename(tmp, target); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func parsePID(s string) int {
